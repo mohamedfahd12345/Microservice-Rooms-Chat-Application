@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>WebSocket Chat Test</title>
+    <style>
+        #messages {
+            height: 300px;
+            overflow-y: auto;
+            border: 1px solid #ccc;
+            margin-bottom: 10px;
+            padding: 10px;
+        }
+        .message {
+            margin: 5px 0;
+            padding: 5px;
+            border-radius: 5px;
+        }
+        .received {
+            background-color: #e3f2fd;
+        }
+        .sent {
+            background-color: #e8f5e9;
+            text-align: right;
+        }
+    </style>
+</head>
+<body>
+    <div>
+        <label for="userIdInput">User ID:</label>
+        <input type="text" id="userIdInput" placeholder="Enter user ID">
+        
+        <label for="roomIdInput">Room ID:</label>
+        <input type="text" id="roomIdInput" placeholder="Enter room ID">
+        
+        <label for="usernameInput">Username:</label>
+        <input type="text" id="usernameInput" placeholder="Enter username">
+        
+        <button onclick="connect()">Connect</button>
+    </div>
+
+    <div id="chatContainer" style="display: none;">
+        <div id="messages"></div>
+        <div>
+            <input type="text" id="messageInput" placeholder="Type a message...">
+            <button onclick="sendMessage()">Send</button>
+        </div>
+    </div>
+
+    <script>
+        let ws = null;
+        
+        function connect() {
+            const userId = document.getElementById('userIdInput').value;
+            const roomId = document.getElementById('roomIdInput').value;
+            const username = document.getElementById('usernameInput').value;
+
+            if (!userId || !roomId) {
+                alert('User ID and Room ID are required!');
+                return;
+            }
+
+            const wsUrl = `ws://localhost:8080/ws?user_id=${userId}&room_id=${roomId}&username=${username}`;
+            ws = new WebSocket(wsUrl);
+
+            ws.onopen = () => {
+                console.log('Connected to WebSocket');
+                document.getElementById('chatContainer').style.display = 'block';
+                addMessage('System', 'Connected to chat room', 'received');
+            };
+
+            ws.onmessage = (event) => {
+                const message = JSON.parse(event.data);
+                addMessage(message.username, message.content, 'received');
+            };
+
+            ws.onclose = () => {
+                console.log('Disconnected from WebSocket');
+                addMessage('System', 'Disconnected from chat room', 'received');
+            };
+
+            ws.onerror = (error) => {
+                console.error('WebSocket error:', error);
+                addMessage('System', 'Error: ' + error.message, 'received');
+            };
+        }
+
+        function sendMessage() {
+            if (!ws || ws.readyState !== WebSocket.OPEN) {
+                alert('Not connected to chat room!');
+                return;
+            }
+
+            const messageInput = document.getElementById('messageInput');
+            const content = messageInput.value.trim();
+            
+            if (content) {
+                const message = {
+                    content: content,
+                    type: 'message'
+                };
+
+                ws.send(JSON.stringify(message));
+                addMessage('You', content, 'sent');
+                messageInput.value = '';
+            }
+        }
+
+        function addMessage(sender, content, type) {
+            const messagesDiv = document.getElementById('messages');
+            const messageDiv = document.createElement('div');
+            messageDiv.className = `message ${type}`;
+            messageDiv.textContent = `${sender}: ${content}`;
+            messagesDiv.appendChild(messageDiv);
+            messagesDiv.scrollTop = messagesDiv.scrollHeight;
+        }
+
+        // Allow sending message with Enter key
+        document.getElementById('messageInput').addEventListener('keypress', (e) => {
+            if (e.key === 'Enter') {
+                sendMessage();
+            }
+        });
+    </script>
+</body>
+</html>

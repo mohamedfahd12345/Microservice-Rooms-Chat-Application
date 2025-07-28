@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Chat Test</title>
+</head>
+<body>
+    <h2>Chat Test</h2>
+    <div id="messages" style="height: 300px; overflow-y: scroll; border: 1px solid #ccc; padding: 10px; margin-bottom: 10px;"></div>
+    <input type="text" id="messageInput" placeholder="Type a message...">
+    <button onclick="sendMessage()">Send</button>
+
+    <script>
+        const messagesDiv = document.getElementById('messages');
+        const messageInput = document.getElementById('messageInput');
+        
+        // Connect to WebSocket with required parameters
+        const ws = new WebSocket("ws://localhost:8081/ws?user_id=user2&room_id=room1");
+
+        // Connection opened
+        ws.onopen = function() {
+            appendMessage("System", "Connected to chat server");
+        };
+
+        // Listen for messages
+        ws.onmessage = function(event) {
+            const message = JSON.parse(event.data);
+            appendMessage(message.user_id, message.content);
+        };
+
+        // Handle errors
+        ws.onerror = function(error) {
+            appendMessage("System", "Error: " + error);
+        };
+
+        // Handle connection close
+        ws.onclose = function() {
+            appendMessage("System", "Disconnected from chat server");
+        };
+
+        function sendMessage() {
+            if (messageInput.value) {
+                const message = {
+                    content: messageInput.value,
+                    username: "User1"
+                };
+                ws.send(JSON.stringify(message));
+                messageInput.value = "";
+            }
+        }
+
+        function appendMessage(sender, content) {
+            const messageElement = document.createElement('div');
+            messageElement.textContent = `${sender}: ${content}`;
+            messagesDiv.appendChild(messageElement);
+            messagesDiv.scrollTop = messagesDiv.scrollHeight;
+        }
+
+        // Allow sending with Enter key
+        messageInput.addEventListener('keypress', function(e) {
+            if (e.key === 'Enter') {
+                sendMessage();
+            }
+        });
+    </script>
+</body>
+</html>
