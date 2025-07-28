@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
+	"strconv"
 	"sync"
 	"time"
+
+	"bff-service/pb"
 
 	"github.com/go-redis/redis/v8"
 	"github.com/gorilla/websocket"
 	"github.com/joho/godotenv"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type Message struct {
@@ -34,19 +38,12 @@ type ClientConnection struct {
 	bff      *BFFService
 }
 
-type ChatServiceConnection struct {
-	conn   *websocket.Conn
-	roomID string
-	bff    *BFFService
-}
-
 type BFFService struct {
 	clients           map[*ClientConnection]bool
 	register          chan *ClientConnection
 	unregister        chan *ClientConnection
 	broadcast         chan Message
-	chatServiceURL    string
-	chatConnections   map[string]*ChatServiceConnection
+	chatServiceClient pb.ChatServiceClient
 	mu                sync.RWMutex
 	redis             *redis.Client
 }
@@ -57,15 +54,14 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-func newBFFService(chatServiceURL string, redisClient *redis.Client) *BFFService {
+func newBFFService(chatServiceClient pb.ChatServiceClient, redisClient *redis.Client) *BFFService {
 	return &BFFService{
-		clients:         make(map[*ClientConnection]bool),
-		register:        make(chan *ClientConnection),
-		unregister:      make(chan *ClientConnection),
-		broadcast:       make(chan Message),
-		chatServiceURL:  chatServiceURL,
-		chatConnections: make(map[string]*ChatServiceConnection),
-		redis:           redisClient,
+		clients:           make(map[*ClientConnection]bool),
+		register:          make(chan *ClientConnection),
+		unregister:        make(chan *ClientConnection),
+		broadcast:         make(chan Message),
+		chatServiceClient: chatServiceClient,
+		redis:             redisClient,
 	}
 }
 
@@ -80,8 +76,8 @@ func (bff *BFFService) run() {
 			bff.clients[client] = true
 			bff.mu.Unlock()
 
-			// Ensure connection to chat service for this room
-			go bff.ensureChatServiceConnection(client.roomID, client.userID)
+			// Send join message to chat service via gRPC
+			go bff.sendJoinMessage(client.userID, client.username, client.roomID)
 
 		case client := <-bff.unregister:
 			bff.mu.Lock()
@@ -91,9 +87,12 @@ func (bff *BFFService) run() {
 			}
 			bff.mu.Unlock()
 
+			// Send leave message to chat service via gRPC
+			go bff.sendLeaveMessage(client.userID, client.roomID)
+
 		case message := <-bff.broadcast:
-			// Forward message to appropriate chat service
-			bff.forwardToChatService(message)
+			// Forward message to chat service via gRPC
+			go bff.sendMessageToChat(message)
 		}
 	}
 }
@@ -137,88 +136,49 @@ func (bff *BFFService) broadcastToClients(message Message) {
 	}
 }
 
-func (bff *BFFService) ensureChatServiceConnection(roomID, userID string) {
-	bff.mu.Lock()
-	defer bff.mu.Unlock()
+func (bff *BFFService) sendJoinMessage(userID, username, roomID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	if _, exists := bff.chatConnections[roomID]; exists {
-		return
-	}
+	_, err := bff.chatServiceClient.JoinRoom(ctx, &pb.JoinRoomRequest{
+		UserId:   userID,
+		Username: username,
+		RoomId:   roomID,
+	})
 
-	// Create WebSocket URL for chat service
-	u, err := url.Parse(bff.chatServiceURL)
 	if err != nil {
-		log.Printf("Error parsing chat service URL: %v", err)
-		return
-	}
-
-	u.Scheme = "ws"
-	u.Path = "/ws"
-	q := u.Query()
-	q.Set("user_id", userID)
-	q.Set("room_id", roomID)
-	u.RawQuery = q.Encode()
-
-	// Connect to chat service
-	conn, _, err := websocket.DefaultDialer.Dial(u.String(), nil)
-	if err != nil {
-		log.Printf("Error connecting to chat service: %v", err)
-		return
-	}
-
-	chatConn := &ChatServiceConnection{
-		conn:   conn,
-		roomID: roomID,
-		bff:    bff,
-	}
-
-	bff.chatConnections[roomID] = chatConn
-
-	// Start reading from chat service
-	go chatConn.readPump()
-}
-
-func (bff *BFFService) forwardToChatService(message Message) {
-	bff.mu.RLock()
-	chatConn, exists := bff.chatConnections[message.RoomID]
-	bff.mu.RUnlock()
-
-	if !exists {
-		log.Printf("No chat service connection for room: %s", message.RoomID)
-		return
-	}
-
-	err := chatConn.conn.WriteJSON(message)
-	if err != nil {
-		log.Printf("Error forwarding message to chat service: %v", err)
-		// Remove failed connection
-		bff.mu.Lock()
-		delete(bff.chatConnections, message.RoomID)
-		bff.mu.Unlock()
-		chatConn.conn.Close()
+		log.Printf("Error sending join message to chat service: %v", err)
 	}
 }
 
-func (c *ChatServiceConnection) readPump() {
-	defer func() {
-		c.bff.mu.Lock()
-		delete(c.bff.chatConnections, c.roomID)
-		c.bff.mu.Unlock()
-		c.conn.Close()
-	}()
+func (bff *BFFService) sendLeaveMessage(userID, roomID string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	for {
-		var message Message
-		err := c.conn.ReadJSON(&message)
-		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("Chat service connection error: %v", err)
-			}
-			break
-		}
+	_, err := bff.chatServiceClient.LeaveRoom(ctx, &pb.LeaveRoomRequest{
+		UserId: userID,
+		RoomId: roomID,
+	})
 
-		// Message will be received via Redis subscription
-		// This is mainly for connection management
+	if err != nil {
+		log.Printf("Error sending leave message to chat service: %v", err)
+	}
+}
+
+func (bff *BFFService) sendMessageToChat(message Message) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	_, err := bff.chatServiceClient.SendMessage(ctx, &pb.SendMessageRequest{
+		UserId:   message.UserID,
+		Username: message.Username,
+		Content:  message.Content,
+		RoomId:   message.RoomID,
+		Type:     message.Type,
+	})
+
+	if err != nil {
+		log.Printf("Error sending message to chat service: %v", err)
 	}
 }
 
@@ -250,6 +210,9 @@ func (c *ClientConnection) readPump() {
 		msg.Username = c.username
 		msg.RoomID = c.roomID
 		msg.Timestamp = time.Now()
+		if msg.Type == "" {
+			msg.Type = "message"
+		}
 
 		c.bff.broadcast <- msg
 	}
@@ -320,6 +283,72 @@ func serveWS(bff *BFFService, w http.ResponseWriter, r *http.Request) {
 	go client.readPump()
 }
 
+func serveChatHistory(bff *BFFService, w http.ResponseWriter, r *http.Request) {
+	roomID := r.URL.Query().Get("room_id")
+	if roomID == "" {
+		http.Error(w, "room_id is required", http.StatusBadRequest)
+		return
+	}
+
+	limitStr := r.URL.Query().Get("limit")
+	offsetStr := r.URL.Query().Get("offset")
+
+	limit := int32(50) // default
+	offset := int32(0) // default
+
+	if limitStr != "" {
+		if l, err := strconv.ParseInt(limitStr, 10, 32); err == nil {
+			limit = int32(l)
+		}
+	}
+
+	if offsetStr != "" {
+		if o, err := strconv.ParseInt(offsetStr, 10, 32); err == nil {
+			offset = int32(o)
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	response, err := bff.chatServiceClient.GetChatHistory(ctx, &pb.GetChatHistoryRequest{
+		RoomId: roomID,
+		Limit:  limit,
+		Offset: offset,
+	})
+
+	if err != nil {
+		log.Printf("Error getting chat history: %v", err)
+		http.Error(w, "Failed to get chat history", http.StatusInternalServerError)
+		return
+	}
+
+	// Convert protobuf messages to JSON
+	messages := make([]Message, len(response.Messages))
+	for i, msg := range response.Messages {
+		messages[i] = Message{
+			ID:        msg.Id,
+			UserID:    msg.UserId,
+			Username:  msg.Username,
+			Content:   msg.Content,
+			RoomID:    msg.RoomId,
+			Type:      msg.Type,
+			Timestamp: msg.Timestamp.AsTime(),
+		}
+	}
+
+	historyResponse := struct {
+		Messages   []Message `json:"messages"`
+		TotalCount int32     `json:"total_count"`
+	}{
+		Messages:   messages,
+		TotalCount: response.TotalCount,
+	}
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(historyResponse)
+}
+
 func main() {
 	// Load environment variables
 	err := godotenv.Load()
@@ -327,9 +356,9 @@ func main() {
 		log.Printf("Warning: .env file not found")
 	}
 
-	chatServiceURL := os.Getenv("CHAT_SERVICE_URL")
-	if chatServiceURL == "" {
-		chatServiceURL = "ws://localhost:8081"
+	chatServiceGRPCURL := os.Getenv("CHAT_SERVICE_GRPC_URL")
+	if chatServiceGRPCURL == "" {
+		chatServiceGRPCURL = "localhost:50051"
 	}
 
 	redisURL := os.Getenv("REDIS_URL")
@@ -341,6 +370,15 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
+
+	// Connect to chat service via gRPC
+	conn, err := grpc.Dial(chatServiceGRPCURL, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		log.Fatalf("Failed to connect to chat service: %v", err)
+	}
+	defer conn.Close()
+
+	chatServiceClient := pb.NewChatServiceClient(conn)
 
 	// Initialize Redis client
 	rdb := redis.NewClient(&redis.Options{
@@ -354,7 +392,7 @@ func main() {
 		log.Fatalf("Failed to connect to Redis: %v", err)
 	}
 
-	bff := newBFFService(chatServiceURL, rdb)
+	bff := newBFFService(chatServiceClient, rdb)
 	go bff.run()
 
 	// Serve static files
@@ -362,6 +400,14 @@ func main() {
 
 	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		serveWS(bff, w, r)
+	})
+
+	http.HandleFunc("/api/chat/history", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		serveChatHistory(bff, w, r)
 	})
 
 	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

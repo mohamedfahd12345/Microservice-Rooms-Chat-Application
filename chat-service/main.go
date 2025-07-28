@@ -5,14 +5,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
-	"sync"
 	"time"
 
+	"chat-service/models"
+	"chat-service/pb"
+
 	"github.com/go-redis/redis/v8"
-	"github.com/gorilla/websocket"
+	"github.com/google/uuid"
 	"github.com/joho/godotenv"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/timestamppb"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
 
 type Message struct {
@@ -22,97 +29,16 @@ type Message struct {
 	Content   string    `json:"content"`
 	RoomID    string    `json:"room_id"`
 	Timestamp time.Time `json:"timestamp"`
-	Type      string    `json:"type"` // "message", "join", "leave"
+	Type      string    `json:"type"`
 }
 
-type Client struct {
-	conn   *websocket.Conn
-	send   chan Message
-	userID string
-	roomID string
-	hub    *Hub
+type ChatServer struct {
+	pb.UnimplementedChatServiceServer
+	db    *gorm.DB
+	redis *redis.Client
 }
 
-type Hub struct {
-	clients    map[*Client]bool
-	broadcast  chan Message
-	register   chan *Client
-	unregister chan *Client
-	rooms      map[string]map[*Client]bool
-	mu         sync.RWMutex
-	redis      *redis.Client
-}
-
-var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
-}
-
-func newHub(redisClient *redis.Client) *Hub {
-	return &Hub{
-		clients:    make(map[*Client]bool),
-		broadcast:  make(chan Message),
-		register:   make(chan *Client),
-		unregister: make(chan *Client),
-		rooms:      make(map[string]map[*Client]bool),
-		redis:      redisClient,
-	}
-}
-
-func (h *Hub) run() {
-	for {
-		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			h.clients[client] = true
-			if h.rooms[client.roomID] == nil {
-				h.rooms[client.roomID] = make(map[*Client]bool)
-			}
-			h.rooms[client.roomID][client] = true
-			h.mu.Unlock()
-
-			// Send join notification
-			joinMsg := Message{
-				ID:        fmt.Sprintf("%d", time.Now().UnixNano()),
-				UserID:    client.userID,
-				Content:   fmt.Sprintf("User %s joined the room", client.userID),
-				RoomID:    client.roomID,
-				Timestamp: time.Now(),
-				Type:      "join",
-			}
-			h.publishToRedis(joinMsg)
-
-		case client := <-h.unregister:
-			h.mu.Lock()
-			if _, ok := h.clients[client]; ok {
-				delete(h.clients, client)
-				delete(h.rooms[client.roomID], client)
-				if len(h.rooms[client.roomID]) == 0 {
-					delete(h.rooms, client.roomID)
-				}
-				close(client.send)
-			}
-			h.mu.Unlock()
-
-			// Send leave notification
-			leaveMsg := Message{
-				ID:        fmt.Sprintf("%d", time.Now().UnixNano()),
-				UserID:    client.userID,
-				Content:   fmt.Sprintf("User %s left the room", client.userID),
-				RoomID:    client.roomID,
-				Timestamp: time.Now(),
-				Type:      "leave",
-			}
-			h.publishToRedis(leaveMsg)
-
-		case message := <-h.broadcast:
-			h.publishToRedis(message)
-		}
-	}
-}
-
-func (h *Hub) publishToRedis(message Message) {
+func (s *ChatServer) publishToRedis(message Message) {
 	ctx := context.Background()
 	data, err := json.Marshal(message)
 	if err != nil {
@@ -120,145 +46,190 @@ func (h *Hub) publishToRedis(message Message) {
 		return
 	}
 
-	err = h.redis.Publish(ctx, fmt.Sprintf("chat:%s", message.RoomID), data).Err()
+	err = s.redis.Publish(ctx, fmt.Sprintf("chat:%s", message.RoomID), data).Err()
 	if err != nil {
 		log.Printf("Error publishing to Redis: %v", err)
 	}
 }
 
-func (h *Hub) subscribeToRedis() {
-	ctx := context.Background()
-	pubsub := h.redis.PSubscribe(ctx, "chat:*")
+// gRPC Server Methods
+func (s *ChatServer) SendMessage(ctx context.Context, req *pb.SendMessageRequest) (*pb.SendMessageResponse, error) {
+	msgID := uuid.New().String()
+	timestamp := time.Now()
 
-	for {
-		msg, err := pubsub.ReceiveMessage(ctx)
-		if err != nil {
-			log.Printf("Error receiving message from Redis: %v", err)
-			continue
-		}
-
-		var chatMsg Message
-		err = json.Unmarshal([]byte(msg.Payload), &chatMsg)
-		if err != nil {
-			log.Printf("Error unmarshaling message: %v", err)
-			continue
-		}
-
-		h.broadcastToRoom(chatMsg)
+	// Create message model for database
+	dbMessage := &models.ChatMessage{
+		ID:        msgID,
+		UserID:    req.UserId,
+		Username:  req.Username,
+		Content:   req.Content,
+		RoomID:    req.RoomId,
+		Type:      req.Type,
+		Timestamp: timestamp,
 	}
+
+	// Save to database
+	if err := s.db.Create(dbMessage).Error; err != nil {
+		log.Printf("Error saving message to database: %v", err)
+		return &pb.SendMessageResponse{
+			Success: false,
+			Message: "Failed to save message",
+		}, err
+	}
+
+	// Create message for broadcasting
+	message := Message{
+		ID:        msgID,
+		UserID:    req.UserId,
+		Username:  req.Username,
+		Content:   req.Content,
+		RoomID:    req.RoomId,
+		Type:      req.Type,
+		Timestamp: timestamp,
+	}
+
+	// Broadcast message via Redis
+	s.publishToRedis(message)
+
+	return &pb.SendMessageResponse{
+		Success: true,
+		Message: "Message sent successfully",
+		SentMessage: &pb.Message{
+			Id:        msgID,
+			UserId:    req.UserId,
+			Username:  req.Username,
+			Content:   req.Content,
+			RoomId:    req.RoomId,
+			Type:      req.Type,
+			Timestamp: timestamppb.New(timestamp),
+		},
+	}, nil
 }
 
-func (h *Hub) broadcastToRoom(message Message) {
-	h.mu.RLock()
-	clients := h.rooms[message.RoomID]
-	h.mu.RUnlock()
+func (s *ChatServer) GetChatHistory(ctx context.Context, req *pb.GetChatHistoryRequest) (*pb.GetChatHistoryResponse, error) {
+	var messages []models.ChatMessage
+	var totalCount int64
 
-	for client := range clients {
-		select {
-		case client.send <- message:
-		default:
-			h.mu.Lock()
-			delete(h.clients, client)
-			delete(h.rooms[message.RoomID], client)
-			if len(h.rooms[message.RoomID]) == 0 {
-				delete(h.rooms, message.RoomID)
-			}
-			close(client.send)
-			h.mu.Unlock()
-		}
-	}
-}
+	// Get total count
+	s.db.Model(&models.ChatMessage{}).Where("room_id = ?", req.RoomId).Count(&totalCount)
 
-func (c *Client) readPump() {
-	defer func() {
-		c.hub.unregister <- c
-		c.conn.Close()
-	}()
-
-	c.conn.SetReadLimit(512)
-	c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-	c.conn.SetPongHandler(func(string) error {
-		c.conn.SetReadDeadline(time.Now().Add(60 * time.Second))
-		return nil
-	})
-
-	for {
-		var msg Message
-		err := c.conn.ReadJSON(&msg)
-		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
-				log.Printf("error: %v", err)
-			}
-			break
-		}
-
-		msg.ID = fmt.Sprintf("%d", time.Now().UnixNano())
-		msg.UserID = c.userID
-		msg.RoomID = c.roomID
-		msg.Timestamp = time.Now()
-		msg.Type = "message"
-
-		c.hub.broadcast <- msg
-	}
-}
-
-func (c *Client) writePump() {
-	ticker := time.NewTicker(54 * time.Second)
-	defer func() {
-		ticker.Stop()
-		c.conn.Close()
-	}()
-
-	for {
-		select {
-		case message, ok := <-c.send:
-			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if !ok {
-				c.conn.WriteMessage(websocket.CloseMessage, []byte{})
-				return
-			}
-
-			if err := c.conn.WriteJSON(message); err != nil {
-				log.Println(err)
-				return
-			}
-
-		case <-ticker.C:
-			c.conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-			if err := c.conn.WriteMessage(websocket.PingMessage, nil); err != nil {
-				return
-			}
-		}
-	}
-}
-
-func serveWS(hub *Hub, w http.ResponseWriter, r *http.Request) {
-	userID := r.URL.Query().Get("user_id")
-	roomID := r.URL.Query().Get("room_id")
-
-	if userID == "" || roomID == "" {
-		http.Error(w, "user_id and room_id are required", http.StatusBadRequest)
-		return
+	// Get messages with pagination
+	limit := req.Limit
+	if limit <= 0 {
+		limit = 50
 	}
 
-	conn, err := upgrader.Upgrade(w, r, nil)
+	offset := req.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	err := s.db.Where("room_id = ?", req.RoomId).
+		Order("timestamp DESC").
+		Limit(int(limit)).
+		Offset(int(offset)).
+		Find(&messages).Error
+
 	if err != nil {
-		log.Println(err)
-		return
+		log.Printf("Error fetching chat history: %v", err)
+		return nil, err
 	}
 
-	client := &Client{
-		conn:   conn,
-		send:   make(chan Message, 256),
-		userID: userID,
-		roomID: roomID,
-		hub:    hub,
+	// Convert to protobuf messages
+	pbMessages := make([]*pb.Message, len(messages))
+	for i, msg := range messages {
+		pbMessages[i] = &pb.Message{
+			Id:        msg.ID,
+			UserId:    msg.UserID,
+			Username:  msg.Username,
+			Content:   msg.Content,
+			RoomId:    msg.RoomID,
+			Type:      msg.Type,
+			Timestamp: timestamppb.New(msg.Timestamp),
+		}
 	}
 
-	client.hub.register <- client
+	return &pb.GetChatHistoryResponse{
+		Messages:   pbMessages,
+		TotalCount: int32(totalCount),
+	}, nil
+}
 
-	go client.writePump()
-	go client.readPump()
+func (s *ChatServer) JoinRoom(ctx context.Context, req *pb.JoinRoomRequest) (*pb.JoinRoomResponse, error) {
+	// Create join message
+	msgID := uuid.New().String()
+	timestamp := time.Now()
+	
+	joinMessage := Message{
+		ID:        msgID,
+		UserID:    req.UserId,
+		Username:  req.Username,
+		Content:   fmt.Sprintf("User %s joined the room", req.Username),
+		RoomID:    req.RoomId,
+		Type:      "join",
+		Timestamp: timestamp,
+	}
+
+	// Save to database
+	dbMessage := &models.ChatMessage{
+		ID:        joinMessage.ID,
+		UserID:    joinMessage.UserID,
+		Username:  joinMessage.Username,
+		Content:   joinMessage.Content,
+		RoomID:    joinMessage.RoomID,
+		Type:      joinMessage.Type,
+		Timestamp: joinMessage.Timestamp,
+	}
+
+	if err := s.db.Create(dbMessage).Error; err != nil {
+		log.Printf("Error saving join message: %v", err)
+	}
+
+	// Broadcast join message via Redis
+	s.publishToRedis(joinMessage)
+
+	return &pb.JoinRoomResponse{
+		Success: true,
+		Message: "Successfully joined room",
+	}, nil
+}
+
+func (s *ChatServer) LeaveRoom(ctx context.Context, req *pb.LeaveRoomRequest) (*pb.LeaveRoomResponse, error) {
+	// Create leave message
+	msgID := uuid.New().String()
+	timestamp := time.Now()
+	
+	leaveMessage := Message{
+		ID:        msgID,
+		UserID:    req.UserId,
+		Content:   fmt.Sprintf("User %s left the room", req.UserId),
+		RoomID:    req.RoomId,
+		Type:      "leave",
+		Timestamp: timestamp,
+	}
+
+	// Save to database
+	dbMessage := &models.ChatMessage{
+		ID:        leaveMessage.ID,
+		UserID:    leaveMessage.UserID,
+		Username:  "", // Username might not be available on leave
+		Content:   leaveMessage.Content,
+		RoomID:    leaveMessage.RoomID,
+		Type:      leaveMessage.Type,
+		Timestamp: leaveMessage.Timestamp,
+	}
+
+	if err := s.db.Create(dbMessage).Error; err != nil {
+		log.Printf("Error saving leave message: %v", err)
+	}
+
+	// Broadcast leave message via Redis
+	s.publishToRedis(leaveMessage)
+
+	return &pb.LeaveRoomResponse{
+		Success: true,
+		Message: "Successfully left room",
+	}, nil
 }
 
 func main() {
@@ -268,14 +239,62 @@ func main() {
 		log.Printf("Warning: .env file not found")
 	}
 
+	// Database configuration
+	dbHost := os.Getenv("DB_HOST")
+	if dbHost == "" {
+		dbHost = "localhost"
+	}
+	dbUser := os.Getenv("DB_USER")
+	if dbUser == "" {
+		dbUser = "postgres"
+	}
+	dbPassword := os.Getenv("DB_PASSWORD")
+	if dbPassword == "" {
+		dbPassword = "fahd"
+	}
+	dbName := os.Getenv("DB_NAME")
+	if dbName == "" {
+		dbName = "walletdb"
+	}
+	dbPort := os.Getenv("DB_PORT")
+	if dbPort == "" {
+		dbPort = "5432"
+	}
+	dbSSLMode := os.Getenv("DB_SSLMODE")
+	if dbSSLMode == "" {
+		dbSSLMode = "disable"
+	}
+
+	// Redis configuration
 	redisURL := os.Getenv("REDIS_URL")
 	if redisURL == "" {
 		redisURL = "localhost:6379"
 	}
 
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8081"
+	// Server ports
+	grpcPort := os.Getenv("GRPC_PORT")
+	if grpcPort == "" {
+		grpcPort = "50051"
+	}
+
+	healthPort := os.Getenv("HEALTH_PORT")
+	if healthPort == "" {
+		healthPort = "8081"
+	}
+
+	// Initialize database
+	dsn := fmt.Sprintf("host=%s user=%s password=%s dbname=%s port=%s sslmode=%s",
+		dbHost, dbUser, dbPassword, dbName, dbPort, dbSSLMode)
+
+	db, err := gorm.Open(postgres.Open(dsn), &gorm.Config{})
+	if err != nil {
+		log.Fatalf("Failed to connect to database: %v", err)
+	}
+
+	// Auto migrate
+	err = db.AutoMigrate(&models.ChatMessage{})
+	if err != nil {
+		log.Fatalf("Failed to migrate database: %v", err)
 	}
 
 	// Initialize Redis client
@@ -290,19 +309,59 @@ func main() {
 		log.Fatalf("Failed to connect to Redis: %v", err)
 	}
 
-	hub := newHub(rdb)
-	go hub.run()
-	go hub.subscribeToRedis()
+	// Initialize gRPC server
+	chatServer := &ChatServer{
+		db:    db,
+		redis: rdb,
+	}
 
-	http.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		serveWS(hub, w, r)
-	})
+	// Start health check HTTP server
+	go func() {
+		http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			// Check database connection
+			sqlDB, err := db.DB()
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				w.Write([]byte("Database connection error"))
+				return
+			}
 
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		w.Write([]byte("OK"))
-	})
+			if err := sqlDB.Ping(); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				w.Write([]byte("Database ping failed"))
+				return
+			}
 
-	log.Printf("Chat service starting on port %s", port)
-	log.Fatal(http.ListenAndServe(":"+port, nil))
+			// Check Redis connection
+			_, err = rdb.Ping(context.Background()).Result()
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				w.Write([]byte("Redis connection error"))
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+			w.Write([]byte("OK"))
+		})
+
+		log.Printf("Health check server starting on port %s", healthPort)
+		if err := http.ListenAndServe(":"+healthPort, nil); err != nil {
+			log.Printf("Health check server error: %v", err)
+		}
+	}()
+
+	// Start gRPC server
+	lis, err := net.Listen("tcp", ":"+grpcPort)
+	if err != nil {
+		log.Fatalf("Failed to listen on gRPC port: %v", err)
+	}
+
+	grpcServer := grpc.NewServer()
+	pb.RegisterChatServiceServer(grpcServer, chatServer)
+
+	log.Printf("Chat service (gRPC only) starting on port %s", grpcPort)
+	log.Printf("Health check available on port %s", healthPort)
+	if err := grpcServer.Serve(lis); err != nil {
+		log.Fatalf("Failed to serve gRPC: %v", err)
+	}
 }
