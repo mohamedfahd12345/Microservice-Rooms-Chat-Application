@@ -136,11 +136,11 @@ func (bff *BFFService) broadcastToClients(message Message) {
 	}
 }
 
-func (bff *BFFService) sendJoinMessage(userID, username, roomID string) {
+func (bff *BFFService) sendJoinMessage(userID, username, roomID string) (bool, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	_, err := bff.chatServiceClient.JoinRoom(ctx, &pb.JoinRoomRequest{
+	resp, err := bff.chatServiceClient.JoinRoom(ctx, &pb.JoinRoomRequest{
 		UserId:   userID,
 		Username: username,
 		RoomId:   roomID,
@@ -148,7 +148,10 @@ func (bff *BFFService) sendJoinMessage(userID, username, roomID string) {
 
 	if err != nil {
 		log.Printf("Error sending join message to chat service: %v", err)
+		return false, "Error connecting to chat service"
 	}
+
+	return resp.Success, resp.Message
 }
 
 func (bff *BFFService) sendLeaveMessage(userID, roomID string) {
@@ -260,6 +263,28 @@ func serveWS(bff *BFFService, w http.ResponseWriter, r *http.Request) {
 
 	if username == "" {
 		username = userID
+	}
+
+	// Check if user can join the room
+	success, message := bff.sendJoinMessage(userID, username, roomID)
+	if !success {
+		// Upgrade connection to WebSocket to send error message
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			log.Println("Upgrade error:", err)
+			return
+		}
+		
+		// Send error message and close connection
+		errorMsg := Message{
+			Content:   message,
+			Type:      "error",
+			Timestamp: time.Now(),
+		}
+		
+		conn.WriteJSON(errorMsg)
+		conn.Close()
+		return
 	}
 
 	conn, err := upgrader.Upgrade(w, r, nil)

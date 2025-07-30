@@ -361,6 +361,19 @@
 
             ws.onmessage = function(event) {
                 const message = JSON.parse(event.data);
+                
+                // Handle error message type
+                if (message.type === "error") {
+                    // Show error message
+                    alert(`Failed to join room: ${message.content}`);
+                    
+                    // Return to login form
+                    document.getElementById('chatInterface').style.display = 'none';
+                    document.getElementById('loginForm').style.display = 'flex';
+                    updateConnectionStatus(false);
+                    return;
+                }
+                
                 displayMessage(message);
             };
 
