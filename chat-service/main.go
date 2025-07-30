@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 	"time"
 
 	"chat-service/models"
@@ -36,6 +37,9 @@ type ChatServer struct {
 	pb.UnimplementedChatServiceServer
 	db    *gorm.DB
 	redis *redis.Client
+	// Map of roomID -> set of userIDs (using map[string]bool as a set)
+	roomUsers      map[string]map[string]bool
+	roomUsersMutex sync.RWMutex
 }
 
 func (s *ChatServer) publishToRedis(message Message) {
@@ -54,6 +58,17 @@ func (s *ChatServer) publishToRedis(message Message) {
 
 // gRPC Server Methods
 func (s *ChatServer) SendMessage(ctx context.Context, req *pb.SendMessageRequest) (*pb.SendMessageResponse, error) {
+	// Check if user is in the room
+	s.roomUsersMutex.RLock()
+	if !s.roomUsers[req.RoomId][req.UserId] {
+		s.roomUsersMutex.RUnlock()
+		return &pb.SendMessageResponse{
+			Success: false,
+			Message: "User is not in the room",
+		}, fmt.Errorf("user is not in the room")
+	}
+	s.roomUsersMutex.RUnlock()
+
 	msgID := uuid.New().String()
 	timestamp := time.Now()
 
@@ -156,10 +171,30 @@ func (s *ChatServer) GetChatHistory(ctx context.Context, req *pb.GetChatHistoryR
 }
 
 func (s *ChatServer) JoinRoom(ctx context.Context, req *pb.JoinRoomRequest) (*pb.JoinRoomResponse, error) {
+	s.roomUsersMutex.Lock()
+	defer s.roomUsersMutex.Unlock()
+
+	// Initialize room if it doesn't exist
+	if s.roomUsers[req.RoomId] == nil {
+		s.roomUsers[req.RoomId] = make(map[string]bool)
+	}
+
+	// Check if user is already in the room
+	if s.roomUsers[req.RoomId][req.UserId] {
+		log.Printf("User %s is already in room %s", req.UserId, req.RoomId)
+		return &pb.JoinRoomResponse{
+			Success: false,
+			Message: "User is already in the room",
+		}, nil
+	}
+
+	// Add user to room
+	s.roomUsers[req.RoomId][req.UserId] = true
+
 	// Create join message
 	msgID := uuid.New().String()
 	timestamp := time.Now()
-	
+
 	joinMessage := Message{
 		ID:        msgID,
 		UserID:    req.UserId,
@@ -195,10 +230,37 @@ func (s *ChatServer) JoinRoom(ctx context.Context, req *pb.JoinRoomRequest) (*pb
 }
 
 func (s *ChatServer) LeaveRoom(ctx context.Context, req *pb.LeaveRoomRequest) (*pb.LeaveRoomResponse, error) {
+	s.roomUsersMutex.Lock()
+	defer s.roomUsersMutex.Unlock()
+
+	// Check if room exists
+	if s.roomUsers[req.RoomId] == nil {
+		return &pb.LeaveRoomResponse{
+			Success: false,
+			Message: "Room does not exist",
+		}, nil
+	}
+
+	// Check if user is in the room
+	if !s.roomUsers[req.RoomId][req.UserId] {
+		return &pb.LeaveRoomResponse{
+			Success: false,
+			Message: "User is not in the room",
+		}, nil
+	}
+
+	// Remove user from room
+	delete(s.roomUsers[req.RoomId], req.UserId)
+
+	// If room is empty, remove it
+	if len(s.roomUsers[req.RoomId]) == 0 {
+		delete(s.roomUsers, req.RoomId)
+	}
+
 	// Create leave message
 	msgID := uuid.New().String()
 	timestamp := time.Now()
-	
+
 	leaveMessage := Message{
 		ID:        msgID,
 		UserID:    req.UserId,
@@ -311,8 +373,9 @@ func main() {
 
 	// Initialize gRPC server
 	chatServer := &ChatServer{
-		db:    db,
-		redis: rdb,
+		db:        db,
+		redis:     rdb,
+		roomUsers: make(map[string]map[string]bool),
 	}
 
 	// Start health check HTTP server
