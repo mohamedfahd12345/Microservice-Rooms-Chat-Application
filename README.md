@@ -19,7 +19,7 @@ The application follows a microservices architecture pattern with the following 
 4. **Redis** – Used for pub/sub messaging between services and caching  
 
 ### 📸 System Architecture Diagram
-![System Architecture Diagram](./screenshots/system-architecture.png)
+![System Architecture Diagram](https://github.com/mohamedfahd12345/Microservice-Rooms-Chat-Application/blob/main/system%20architecture%20diagram.png)
 
 ---
 
