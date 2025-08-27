@@ -53,7 +53,7 @@ The application follows a microservices architecture pattern with the following 
 
 ### ✅ Prerequisites
 - Go **1.23.0** or higher  
-- Docker & Docker Compose (optional, for containerized setup)  
+- Docker 
 - PostgreSQL  
 - Redis  
 
@@ -63,7 +63,7 @@ The application follows a microservices architecture pattern with the following 
 
 1. **Clone the repository**
 ```bash
-git clone <repository-url>
+git clone https://github.com/mohamedfahd12345/Microservice-Rooms-Chat-Application.git
 cd Microservice-Chat
 ````
 
@@ -127,7 +127,8 @@ http://localhost:8080
 
 ### 📸 Application Running
 
-![Application Screenshot](./screenshots/app-running.png)
+![Application Screenshot](https://github.com/mohamedfahd12345/Microservice-Rooms-Chat-Application/blob/main/page1.png)
+![Application Screenshot](https://github.com/mohamedfahd12345/Microservice-Rooms-Chat-Application/blob/main/page2.png)
 
 ---
 
